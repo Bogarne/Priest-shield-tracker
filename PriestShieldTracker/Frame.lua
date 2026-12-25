@@ -16,10 +16,25 @@ local POWER_WORD_SHIELD_IDS = {
   [10898] = true, [10899] = true, [10900] = true, [10901] = true, [25217] = true, [25218] = true, [48065] = true, [48066] = true,
 }
 
+local CombatLogGetCurrentEventInfo = CombatLogGetCurrentEventInfo
+local GetSpellDescription = GetSpellDescription
+local GetTime = GetTime
+local UnitAffectingCombat = UnitAffectingCombat
+local UnitBuff = UnitBuff
+local UnitGUID = UnitGUID
+local UnitName = UnitName
+local math_max = math.max
+local select = select
+local tonumber = tonumber
+local type = type
+
 local maxShield = 0
 local currentShield = 0
 local shieldExpirationTime = 0
-local timer = nil
+local playerGUID = nil
+local playerName = nil
+local lastShown = false
+local lastDisplayedShield = nil
 
 -- === ����� ===
 local frame = CreateFrame("Frame", "PowerWordShieldCenterFrame")
@@ -48,6 +63,66 @@ local function EnsureDefaults()
 end
 
 -- === ��������� ������� ��� ===
+local function RefreshPlayerInfo()
+  if UnitGUID then
+    playerGUID = UnitGUID("player")
+  end
+  playerName = UnitName("player")
+end
+
+local function ClearShield()
+  maxShield = 0
+  currentShield = 0
+  shieldExpirationTime = 0
+end
+
+local function GetLastAbsorbAmount(...)
+  local n = select("#", ...)
+  while n > 11 do
+    local v = select(n, ...)
+    if type(v) == "number" then
+      return v
+    end
+    if v ~= nil and type(v) ~= "boolean" then
+      return nil
+    end
+    n = n - 1
+  end
+  return nil
+end
+
+local function UpdateDisplay(inCombat)
+  local shield = currentShield or 0
+  local visibility = SavedVariables.visibility or 0
+  local style = SavedVariables.style or 0
+  local shouldShow = false
+  if shield > 0 and visibility ~= 2 and style ~= 3 then
+    if visibility == 0 then
+      shouldShow = true
+    elseif visibility == 1 then
+      if inCombat ~= nil then
+        shouldShow = inCombat
+      else
+        shouldShow = UnitAffectingCombat("player") and true or false
+      end
+    end
+  end
+
+  if shouldShow ~= lastShown then
+    lastShown = shouldShow
+    if shouldShow then
+      frame:Show()
+    else
+      frame:Hide()
+    end
+  end
+
+  if shouldShow and shield ~= lastDisplayedShield then
+    lastDisplayedShield = shield
+    fontString:SetText(shield)
+  end
+end
+
 local function ApplyVisual()
   EnsureDefaults()
   local path = SavedVariables.texturePath or "Interface\\AddOns\\PriestShieldTracker\\Aura14.tga"
@@ -56,13 +131,18 @@ local function ApplyVisual()
   -- ��������
   local offsetX = SavedVariables.offsetX or 0
   local offsetY = SavedVariables.offsetY or 0
+  local anchor = PlayerFrame or UIParent
   if path == "Interface\\AddOns\\PriestShieldTracker\\Aura62.tga" then
     frame:SetSize(300, 300)
-    frame:SetPoint("CENTER", PlayerFrame, "CENTER", 570 + offsetX, -360 + offsetY)
+    frame:ClearAllPoints()
+    frame:SetPoint("CENTER", anchor, "CENTER", 570 + offsetX, -360 + offsetY)
+    fontString:ClearAllPoints()
     fontString:SetPoint("CENTER", frame, "CENTER", 100, -80)
   else
     frame:SetSize(100, 100)
-    frame:SetPoint("CENTER", PlayerFrame, "CENTER", 670 + offsetX, -360 + offsetY)
+    frame:ClearAllPoints()
+    frame:SetPoint("CENTER", anchor, "CENTER", 670 + offsetX, -360 + offsetY)
+    fontString:ClearAllPoints()
     fontString:SetPoint("CENTER", frame, "CENTER", 0, -80)
     texture:SetAllPoints()
   end
@@ -74,19 +154,15 @@ local function ApplyVisual()
   else fontString:Hide(); texture:Hide() end
 
   -- ���������
-  local shouldShow = (SavedVariables.visibility == 0 and currentShield > 0)
-    or (SavedVariables.visibility == 1 and UnitAffectingCombat("player") and currentShield > 0)
-  if SavedVariables.visibility == 2 or SavedVariables.style == 3 then shouldShow = false end
-
-  if shouldShow then frame:Show() else frame:Hide() end
-  fontString:SetText(currentShield or 0)
+  UpdateDisplay()
 end
 
 -- === ������� ��������� ===
 local function RecalcShieldFromBuff(resetCurrent)
   local found = false
-  for i = 1, 32 do
-    local _, _, _, _, _, _, expirationTime, _, _, buffSpellId = UnitBuff("player", i)
+  for i = 1, 40 do
+    local name, _, _, _, _, expirationTime, _, _, _, buffSpellId = UnitBuff("player", i)
+    if not name then break end
     if POWER_WORD_SHIELD_IDS[buffSpellId] then
       found = true
       local description = GetSpellDescription(buffSpellId)
@@ -100,80 +176,102 @@ local function RecalcShieldFromBuff(resetCurrent)
     end
   end
   if not found then
-    maxShield = 0
-    currentShield = 0
-    shieldExpirationTime = 0
-    if timer then timer:Cancel(); timer = nil end
+    ClearShield()
   end
 end
 
 -- === ������ ===
-local function HandleEvent(event, unit)
+local function HandleEvent(_, event, unit)
+  if event == "COMBAT_LOG_EVENT_UNFILTERED" then
+    local _, subevent, _, _, _, _, _, destGUID, destName, _, _, spellId = CombatLogGetCurrentEventInfo()
+
+    if not playerGUID and UnitGUID then
+      playerGUID = UnitGUID("player")
+    end
+    if destGUID and playerGUID then
+      if destGUID ~= playerGUID then return end
+    else
+      if not playerName then
+        playerName = UnitName("player")
+      end
+      if not playerName or destName ~= playerName then return end
+    end
+
+    if subevent == "SPELL_ABSORBED" then
+      if currentShield > 0 then
+        local absorbed = GetLastAbsorbAmount(CombatLogGetCurrentEventInfo())
+        if type(absorbed) == "number" and absorbed > 0 then
+          currentShield = math_max(0, currentShield - absorbed)
+          UpdateDisplay()
+        end
+      end
+      return
+    end
+
+    if subevent == "SPELL_AURA_APPLIED" or subevent == "SPELL_AURA_REFRESH" then
+      if POWER_WORD_SHIELD_IDS[spellId] then
+        RecalcShieldFromBuff(true)
+        UpdateDisplay()
+      end
+      return
+    end
+
+    if subevent == "SPELL_AURA_REMOVED" then
+      if POWER_WORD_SHIELD_IDS[spellId] then
+        ClearShield()
+        UpdateDisplay()
+      end
+      return
+    end
+
+    return
+  end
+
+  if event == "UNIT_AURA" then
+    if unit ~= "player" then return end
+    if shieldExpirationTime > 0 and GetTime() >= shieldExpirationTime then
+      ClearShield()
+    end
+    UpdateDisplay()
+    return
+  end
+
+  if event == "PLAYER_REGEN_DISABLED" then
+    UpdateDisplay(true)
+    return
+  end
+
+  if event == "PLAYER_REGEN_ENABLED" then
+    UpdateDisplay(false)
+    return
+  end
+
+  if event == "PLAYER_LOGIN" then
+    RefreshPlayerInfo()
+    return
+  end
+
   if event == "PLAYER_ENTERING_WORLD" then
+    RefreshPlayerInfo()
     EnsureDefaults()
     RecalcShieldFromBuff(true)
     ApplyVisual()
     return
   end
-
-  if event == "UNIT_AURA" and unit == "player" then
-    -- �� ���������� currentShield! ������ ��������� ������
-    ApplyVisual()
-    return
-  end
-
-  if event == "COMBAT_LOG_EVENT_UNFILTERED" then
-    local info = { CombatLogGetCurrentEventInfo() }
-    local subevent = info[2]
-    local destName = info[9]
-    local spellId = info[12]
-    local playerName = UnitName("player")
-
-    if subevent == "SPELL_AURA_APPLIED" and destName == playerName and POWER_WORD_SHIELD_IDS[spellId] then
-      RecalcShieldFromBuff(true)
-      ApplyVisual()
-      return
-    end
-
-    if subevent == "SPELL_AURA_REFRESH" and destName == playerName and POWER_WORD_SHIELD_IDS[spellId] then
-      RecalcShieldFromBuff(true)
-      ApplyVisual()
-      return
-    end
-
-    if subevent == "SPELL_AURA_REMOVED" and destName == playerName and POWER_WORD_SHIELD_IDS[spellId] then
-      maxShield = 0
-      currentShield = 0
-      shieldExpirationTime = 0
-      if timer then timer:Cancel(); timer = nil end
-      ApplyVisual()
-      return
-    end
-
-    if subevent == "SPELL_ABSORBED" and destName == playerName then
-      local absorbed = info[#info]
-      if type(absorbed) == "number" and absorbed > 0 then
-        currentShield = math.max(0, (currentShield or 0) - absorbed)
-        ApplyVisual()
-      end
-      return
-    end
-  end
-
-  if shieldExpirationTime > 0 and GetTime() >= shieldExpirationTime then
-    maxShield = 0
-    currentShield = 0
-    shieldExpirationTime = 0
-    if timer then timer:Cancel(); timer = nil end
-    ApplyVisual()
-  end
 end
 
 -- === ������� ===
+frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
-frame:RegisterEvent("UNIT_AURA")
+if frame.RegisterUnitEvent then
+  frame:RegisterUnitEvent("UNIT_AURA", "player")
+else
+  frame:RegisterEvent("UNIT_AURA")
+end
 frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-frame:SetScript("OnEvent", function(_, event, unit) HandleEvent(event, unit) end)
+frame:RegisterEvent("PLAYER_REGEN_DISABLED")
+frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+frame:SetScript("OnEvent", HandleEvent)
 
 -- === ��������� ===
 SLASH_POWERWORDSHIELD1, SLASH_POWERWORDSHIELD2 = '/pws', '/powerwordshield'
